@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import random
+import re
 import shutil
 import subprocess
 import time
@@ -11,6 +13,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, Literal
 
+from openai import RateLimitError
 from pydantic import BaseModel
 
 from swe_agent.agent.graph import AgentConfig, build_agent_graph, create_initial_state
@@ -22,6 +25,11 @@ from swe_agent.sandbox.docker_env import DockerSandbox
 from swe_agent.tools.core import CoreToolkit
 
 AblationPreset = Literal["baseline", "context_eng", "full"]
+_DIFF_FILE_RE = re.compile(r"^diff --git a/\S+ b/(\S+)$", re.MULTILINE)
+
+
+class QuotaExhaustedError(RuntimeError):
+    """Raised when the upstream API returns 429 quota exhausted after all retries."""
 
 
 class SWEBenchTask(BaseModel):
@@ -51,6 +59,7 @@ class TaskEvalMetrics(BaseModel):
     latency_sec: float
     estimated_cost_usd: float
     patch_chars: int
+    verification_method: str = "agent_verified"
     error: str | None = None
 
 
@@ -157,10 +166,73 @@ def _append_metrics_jsonl(path: Path, metrics: TaskEvalMetrics) -> None:
         fh.write(metrics.model_dump_json() + "\n")
 
 
+def _load_existing_metrics(path: Path) -> list[TaskEvalMetrics]:
+    if not path.is_file():
+        return []
+    records: list[TaskEvalMetrics] = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        records.append(TaskEvalMetrics.model_validate_json(stripped))
+    return records
+
+
+def _verify_with_test_patch(
+    sandbox: Any,
+    repo_dir: Path,
+    task: SWEBenchTask,
+) -> tuple[bool | None, str]:
+    """Attempt to apply SWE-bench test_patch and run its pytest targets in DockerSandbox."""
+    if not task.test_patch.strip():
+        return None, "no_test_patch"
+
+    test_files = [f for f in _DIFF_FILE_RE.findall(task.test_patch) if f.endswith(".py")]
+    if not test_files:
+        return None, "no_test_files"
+
+    apply_proc = subprocess.run(
+        ["git", "apply", "--whitespace=nowarn", "-"],
+        input=task.test_patch,
+        cwd=repo_dir.resolve(),
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    if apply_proc.returncode != 0:
+        return None, "test_patch_apply_failed"
+
+    try:
+        targets = " ".join(test_files[:5])
+        res = sandbox.exec_command(f"PYTHONPATH=. pytest -q {targets}", timeout=60)
+        combined = res.combined_output
+        if res.exit_code == 0:
+            return True, "test_patch"
+        if "ModuleNotFoundError" in combined or "ImportError" in combined:
+            return None, "env_missing"
+        return False, "test_patch"
+    finally:
+        subprocess.run(
+            ["git", "apply", "-R", "--whitespace=nowarn", "-"],
+            input=task.test_patch,
+            cwd=repo_dir.resolve(),
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+
+
 def prepare_task_repo(task: SWEBenchTask, work_dir: Path) -> Path:
     """Clone task repository (cached) and check out an isolated copy at base_commit."""
     work_dir.mkdir(parents=True, exist_ok=True)
-    cache_dir = work_dir / "_repo_cache" / task.repo.replace("/", "__")
+    cache_root = (
+        work_dir.parent / "_repo_cache"
+        if work_dir.name in ("baseline", "context_eng", "full")
+        else work_dir / "_repo_cache"
+    )
+    cache_dir = cache_root / task.repo.replace("/", "__")
     if not cache_dir.exists():
         cache_dir.parent.mkdir(parents=True, exist_ok=True)
         subprocess.run(
@@ -219,6 +291,8 @@ async def evaluate_single_task(
     git_diff = ""
     error_msg: str | None = None
     result_state: dict[str, Any] = {}
+    test_patch_resolved: bool | None = None
+    verification_method = "agent_verified"
 
     try:
         with (
@@ -261,14 +335,28 @@ async def evaluate_single_task(
                     await mcp_manager.close()
 
             git_diff = capture_git_diff(repo_dir)
+            if git_diff.strip():
+                test_patch_resolved, method = _verify_with_test_patch(sandbox, repo_dir, task)
+                if test_patch_resolved is not None:
+                    verification_method = method
+
             root_span.update(
                 output={
                     "finished": bool(result_state.get("finished")),
                     "verified": bool(result_state.get("last_verification_passed")),
+                    "test_patch_resolved": test_patch_resolved,
                     "patch_chars": len(git_diff),
                 }
             )
+    except RateLimitError as exc:
+        raise QuotaExhaustedError(
+            f"Rate limit / quota exhausted on {task.instance_id}: {exc}"
+        ) from exc
     except Exception as exc:
+        if "429" in str(exc) and "quota" in str(exc).lower():
+            raise QuotaExhaustedError(
+                f"Rate limit / quota exhausted on {task.instance_id}: {exc}"
+            ) from exc
         error_msg = str(exc)
     finally:
         if owns_llm:
@@ -282,7 +370,12 @@ async def evaluate_single_task(
         completion_tokens=int(raw_usage.get("completion_tokens", 0)),
         cached_tokens=int(raw_usage.get("cached_tokens", 0)),
     )
-    resolved = bool(git_diff.strip()) and bool(result_state.get("last_verification_passed", False))
+    if test_patch_resolved is not None:
+        resolved = bool(git_diff.strip()) and test_patch_resolved
+    else:
+        resolved = bool(git_diff.strip()) and bool(
+            result_state.get("last_verification_passed", False)
+        )
     metrics = TaskEvalMetrics(
         instance_id=task.instance_id,
         config_name=preset,
@@ -297,6 +390,7 @@ async def evaluate_single_task(
         latency_sec=latency_sec,
         estimated_cost_usd=estimate_cost_usd(settings.orchestrator_model, usage),
         patch_chars=len(git_diff),
+        verification_method=verification_method,
         error=error_msg,
     )
     return git_diff, metrics
@@ -308,12 +402,19 @@ async def run_ablation_benchmark(
     settings: Settings,
     limit: int = 50,
     seed: int = 42,
+    concurrency: int = 1,
+    resume: bool = True,
     output_dir: Path = Path("eval_results"),
     work_dir: Path = Path(".eval_workspaces"),
     tasks: Sequence[SWEBenchTask] | None = None,
     sandbox_image: str = "swe-agent-sandbox:latest",
+    task_evaluator: Callable[..., Any] | None = None,
+    on_status: Callable[[str], None] | None = None,
 ) -> list[TaskEvalMetrics]:
-    """Run an ablation preset over SWE-bench Lite tasks and persist JSONL outputs."""
+    """Run an ablation preset with resume, bounded concurrency, and graceful 429 stop."""
+    if concurrency < 1:
+        raise ValueError("concurrency must be >= 1")
+
     selected_tasks = (
         list(tasks)
         if tasks is not None
@@ -324,31 +425,81 @@ async def run_ablation_benchmark(
     predictions_path = preset_dir / "predictions.jsonl"
     metrics_path = preset_dir / "metrics.jsonl"
     preset_dir.mkdir(parents=True, exist_ok=True)
-    predictions_path.write_text("", encoding="utf-8")
-    metrics_path.write_text("", encoding="utf-8")
+
+    existing_metrics: list[TaskEvalMetrics] = []
+    if resume:
+        existing_metrics = _load_existing_metrics(metrics_path)
+    else:
+        predictions_path.write_text("", encoding="utf-8")
+        metrics_path.write_text("", encoding="utf-8")
+
+    completed_ids = {m.instance_id for m in existing_metrics if m.error is None}
+    remaining_tasks = [t for t in selected_tasks if t.instance_id not in completed_ids]
+
+    if on_status is not None and completed_ids:
+        on_status(
+            f"[resume] Skipping {len(selected_tasks) - len(remaining_tasks)} already-completed "
+            f"task(s) for '{preset}'; {len(remaining_tasks)} remaining."
+        )
 
     tracer = AgentTracer(settings)
     model_tag = f"swe-agent-{preset}-{settings.orchestrator_model}"
-    all_metrics: list[TaskEvalMetrics] = []
+    all_metrics: list[TaskEvalMetrics] = list(existing_metrics)
+    evaluator_fn = task_evaluator or evaluate_single_task
+
+    semaphore = asyncio.Semaphore(concurrency)
+    io_lock = asyncio.Lock()
+    quota_exhausted = asyncio.Event()
+
+    async def _run_one(task: SWEBenchTask) -> None:
+        if quota_exhausted.is_set():
+            return
+        async with semaphore:
+            if quota_exhausted.is_set():
+                return
+            try:
+                git_diff, metrics = await evaluator_fn(
+                    task,
+                    preset=preset,
+                    settings=settings,
+                    work_dir=work_dir / preset,
+                    tracer=tracer,
+                    sandbox_image=sandbox_image,
+                )
+            except QuotaExhaustedError as exc:
+                quota_exhausted.set()
+                if on_status is not None:
+                    on_status(
+                        f"[quota] Daily/API 429 quota exhausted on {task.instance_id}: {exc}. "
+                        f"Saved {len(all_metrics)} completed task(s); stopping cleanly."
+                    )
+                return
+
+            async with io_lock:
+                write_prediction_jsonl(
+                    predictions_path,
+                    instance_id=task.instance_id,
+                    model_name_or_path=model_tag,
+                    model_patch=git_diff,
+                )
+                _append_metrics_jsonl(metrics_path, metrics)
+                all_metrics.append(metrics)
+                if on_status is not None:
+                    on_status(
+                        f"[{preset}] {task.instance_id}: resolved={metrics.resolved} "
+                        f"steps={metrics.steps} tokens={metrics.total_tokens:,} "
+                        f"cache={metrics.cache_hit_rate * 100:.1f}% "
+                        f"({len(all_metrics)}/{len(selected_tasks)})"
+                    )
 
     try:
-        for task in selected_tasks:
-            git_diff, metrics = await evaluate_single_task(
-                task,
-                preset=preset,
-                settings=settings,
-                work_dir=work_dir / preset,
-                tracer=tracer,
-                sandbox_image=sandbox_image,
-            )
-            write_prediction_jsonl(
-                predictions_path,
-                instance_id=task.instance_id,
-                model_name_or_path=model_tag,
-                model_patch=git_diff,
-            )
-            _append_metrics_jsonl(metrics_path, metrics)
-            all_metrics.append(metrics)
+        if concurrency == 1:
+            for task in remaining_tasks:
+                if quota_exhausted.is_set():
+                    break
+                await _run_one(task)
+        else:
+            await asyncio.gather(*(_run_one(task) for task in remaining_tasks))
     finally:
         tracer.shutdown()
 

@@ -14,8 +14,11 @@ from swe_agent.cli import app
 from swe_agent.config import Settings
 from swe_agent.evals.report import generate_ablation_markdown, load_metrics_jsonl
 from swe_agent.evals.swebench_runner import (
+    QuotaExhaustedError,
+    SWEBenchTask,
     TaskEvalMetrics,
     get_ablation_config,
+    run_ablation_benchmark,
     write_prediction_jsonl,
 )
 from swe_agent.llm.client import UsageStats
@@ -276,3 +279,84 @@ def test_cli_help_commands() -> None:
     for args in (["--help"], ["run", "--help"], ["eval", "--help"], ["report", "--help"]):
         res = runner.invoke(app, args)
         assert res.exit_code == 0, f"Failed for {args}: {res.output}"
+
+
+async def test_eval_runner_resume_and_graceful_429_stop(tmp_path: Path) -> None:
+    settings = Settings(_env_file=None)
+    tasks = [
+        SWEBenchTask(instance_id="t1", repo="o/r", base_commit="abc", problem_statement="p1"),
+        SWEBenchTask(instance_id="t2", repo="o/r", base_commit="abc", problem_statement="p2"),
+        SWEBenchTask(instance_id="t3", repo="o/r", base_commit="abc", problem_statement="p3"),
+    ]
+    seen_ids: list[str] = []
+
+    async def fake_eval_run1(task: SWEBenchTask, **kwargs: Any) -> tuple[str, TaskEvalMetrics]:
+        seen_ids.append(task.instance_id)
+        if task.instance_id == "t2":
+            raise QuotaExhaustedError("429 daily quota reached")
+        return (
+            "diff --git a/x.py b/x.py\n",
+            TaskEvalMetrics(
+                instance_id=task.instance_id,
+                config_name="full",
+                model_name="m",
+                resolved=True,
+                total_tokens=1000,
+                prompt_tokens=800,
+                completion_tokens=200,
+                cached_tokens=400,
+                cache_hit_rate=0.5,
+                steps=5,
+                latency_sec=1.0,
+                estimated_cost_usd=0.001,
+                patch_chars=25,
+            ),
+        )
+
+    res1 = await run_ablation_benchmark(
+        preset="full",
+        settings=settings,
+        concurrency=1,
+        resume=True,
+        output_dir=tmp_path,
+        tasks=tasks,
+        task_evaluator=fake_eval_run1,
+    )
+    assert [m.instance_id for m in res1] == ["t1"]
+    assert seen_ids == ["t1", "t2"]
+
+    # Resume picks up at t2 and t3, skipping already-completed t1
+    seen_ids.clear()
+
+    async def fake_eval_run2(task: SWEBenchTask, **kwargs: Any) -> tuple[str, TaskEvalMetrics]:
+        seen_ids.append(task.instance_id)
+        return (
+            "diff --git a/x.py b/x.py\n",
+            TaskEvalMetrics(
+                instance_id=task.instance_id,
+                config_name="full",
+                model_name="m",
+                resolved=True,
+                total_tokens=1000,
+                prompt_tokens=800,
+                completion_tokens=200,
+                cached_tokens=400,
+                cache_hit_rate=0.5,
+                steps=5,
+                latency_sec=1.0,
+                estimated_cost_usd=0.001,
+                patch_chars=25,
+            ),
+        )
+
+    res2 = await run_ablation_benchmark(
+        preset="full",
+        settings=settings,
+        concurrency=1,
+        resume=True,
+        output_dir=tmp_path,
+        tasks=tasks,
+        task_evaluator=fake_eval_run2,
+    )
+    assert seen_ids == ["t2", "t3"]
+    assert [m.instance_id for m in res2] == ["t1", "t2", "t3"]

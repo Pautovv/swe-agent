@@ -279,6 +279,14 @@ def eval_cmd(
         int,
         typer.Option("--seed", help="Deterministic sampling seed."),
     ] = 42,
+    concurrency: Annotated[
+        int,
+        typer.Option("--concurrency", min=1, help="Max concurrent task evaluations."),
+    ] = 1,
+    resume: Annotated[
+        bool,
+        typer.Option("--resume/--no-resume", help="Skip instance_ids already in metrics.jsonl."),
+    ] = True,
     output_dir: Annotated[
         Path,
         typer.Option("--output-dir", help="Directory to save predictions.jsonl and metrics.jsonl."),
@@ -299,7 +307,7 @@ def eval_cmd(
     settings = get_settings()
     console.print(
         f"Running SWE-bench Lite ablation [bold cyan]{config}[/bold cyan] "
-        f"(limit={limit}, seed={seed})..."
+        f"(limit={limit}, seed={seed}, concurrency={concurrency}, resume={resume})..."
     )
     metrics = asyncio.run(
         run_ablation_benchmark(
@@ -307,9 +315,12 @@ def eval_cmd(
             settings=settings,
             limit=limit,
             seed=seed,
+            concurrency=concurrency,
+            resume=resume,
             output_dir=output_dir,
             work_dir=work_dir,
             sandbox_image=sandbox_image,
+            on_status=lambda msg: console.print(msg),
         )
     )
 

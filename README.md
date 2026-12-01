@@ -49,15 +49,15 @@ uv run pytest -v
 uv run ruff check .
 ```
 
-## Local Langfuse (Optional Tracing)
+## Local Langfuse Tracing (Headless Setup)
 
-Start self-hosted Langfuse + Postgres:
+`docker-compose.langfuse.yml` boots a self-hosted Langfuse + Postgres stack with headless project/key initialization (no manual UI signup required):
 
 ```bash
 docker compose -f docker-compose.langfuse.yml up -d
 ```
 
-Open `http://localhost:3000`, create a project/API key, and set `LANGFUSE_PUBLIC_KEY` and `LANGFUSE_SECRET_KEY` in `.env`. When keys are omitted, `AgentTracer` runs in safe no-op mode automatically.
+Set `LANGFUSE_PUBLIC_KEY` and `LANGFUSE_SECRET_KEY` in `.env` (matching the compose defaults for local dev) and open `http://localhost:3000` to inspect nested trace trees (`root task -> graph step spans -> LLM generations with prompt/completion/cached tokens, latency & estimated cost -> parallel sub-agent spans`). `AgentTracer` auto-detects Langfuse v2 (`/api/public/ingestion`) vs v3+ (SDK OTEL) and falls back to safe no-op mode when keys are empty.
 
 ## CLI Usage
 
@@ -75,9 +75,19 @@ uv run swe-agent run --repo /path/to/repo --task "Add input validation" --no-hit
 uv run swe-agent run --repo /path/to/repo --task "Fix bug" --sandbox-image swe-agent-sandbox:latest
 ```
 
-## Reproducing the SWE-bench Lite Ablation Study
+## SWE-bench Lite Ablation Study Results
 
-Three reproducible presets share the exact same seeded subset of `princeton-nlp/SWE-bench_Lite` (`--seed 42`):
+Live benchmark on `princeton-nlp/SWE-bench_Lite` (`--seed 42`, `--limit 10`, `--concurrency 1`, isolated Docker sandbox, `gemini-3.5-flash-lite` / `gemini-3.1-flash-lite`; full methodology in [docs/ablation_report.md](docs/ablation_report.md)):
+
+| Config | Tasks | Pass@1 | Avg Tokens | Token Reduction | Cache Hit Rate | Avg Cost (USD) | Avg Steps |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `baseline` | 9 | 0.0% (0/9) | 551,534 | 0.0% | 77.1% | $0.0241 | 39.7 |
+| `context_eng` | 10 | 0.0% (0/10) | 246,760 | +55.3% | 60.9% | $0.0141 | 29.8 |
+| `full` | 7 | 14.3% (1/7) | 406,651 | +26.3% | 67.2% | $0.0211 | 37.7 |
+
+### Reproducing the Ablation Study
+
+Three reproducible presets share the exact same seeded subset of `princeton-nlp/SWE-bench_Lite` (`--seed 42`). `--resume` is enabled by default so runs stopped by daily API quotas (`429`) continue without losing progress:
 
 | Preset | Description |
 | --- | --- |
@@ -85,12 +95,10 @@ Three reproducible presets share the exact same seeded subset of `princeton-nlp/
 | `context_eng` | + AST repo map, Tool Output Offloading, Context Compaction, Prompt Caching, Cache-Safe MCP |
 | `full` | + Parallel `explorer`/`verifier` sub-agents + Evaluator-Optimizer verification gate |
 
-Run a 3-task smoke test or full 50-task ablation:
-
 ```bash
-uv run swe-agent eval --config baseline --limit 50 --seed 42
-uv run swe-agent eval --config context_eng --limit 50 --seed 42
-uv run swe-agent eval --config full --limit 50 --seed 42
+uv run swe-agent eval --config baseline --limit 10 --seed 42 --concurrency 1
+uv run swe-agent eval --config context_eng --limit 10 --seed 42 --concurrency 1
+uv run swe-agent eval --config full --limit 10 --seed 42 --concurrency 1
 
 # Generate Markdown comparison table (Pass@1, Avg Tokens, Token Reduction %, Cache Hit Rate, Avg Cost)
 uv run swe-agent report --results-dir eval_results
