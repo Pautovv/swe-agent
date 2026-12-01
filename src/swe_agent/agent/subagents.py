@@ -202,12 +202,14 @@ class SubagentRunner:
         *,
         max_steps: int = 6,
         strict_tools: bool = False,
+        tracer: Any | None = None,
     ) -> None:
         self._llm_client = llm_client
         self._settings = settings
         self._toolkit = toolkit
         self._max_steps = max_steps
         self._strict_tools = strict_tools
+        self._tracer = tracer
 
     def get_explorer_tools(self) -> list[ToolDefinition]:
         """Return strictly read-only tools for the explorer sub-agent."""
@@ -301,6 +303,24 @@ class SubagentRunner:
 
     async def run(self, args: SpawnSubagentArgs) -> SubagentResult:
         """Run a sub-agent in an isolated local message history on fast_model."""
+        if self._tracer is not None:
+            with self._tracer.span(
+                f"subagent:{args.role}",
+                input_data={"role": args.role, "task_description": args.task_description},
+                metadata={"model": self._settings.fast_model},
+            ) as span:
+                result = await self._run_isolated(args)
+                span.update(
+                    output={
+                        "summary": result.summary,
+                        "steps_used": result.steps_used,
+                        "verification_passed": result.verification_passed,
+                    }
+                )
+                return result
+        return await self._run_isolated(args)
+
+    async def _run_isolated(self, args: SpawnSubagentArgs) -> SubagentResult:
         is_explorer = args.role == "explorer"
         tools = self.get_explorer_tools() if is_explorer else self.get_verifier_tools()
         system_prompt = _EXPLORER_SYSTEM_PROMPT if is_explorer else _VERIFIER_SYSTEM_PROMPT

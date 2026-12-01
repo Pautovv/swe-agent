@@ -40,6 +40,19 @@ class Settings(BaseSettings):
     llm_timeout_seconds: float = Field(default=120.0, gt=0)
     tool_validation_max_retries: int = Field(default=2, ge=0)
 
+    # Langfuse observability (optional; runs in safe no-op mode when keys are empty)
+    langfuse_public_key: SecretStr = Field(default=SecretStr(""))
+    langfuse_secret_key: SecretStr = Field(default=SecretStr(""))
+    langfuse_host: str = "http://localhost:3000"
+
+    @property
+    def langfuse_enabled(self) -> bool:
+        """Return True when both Langfuse API keys are configured."""
+        return bool(
+            self.langfuse_public_key.get_secret_value().strip()
+            and self.langfuse_secret_key.get_secret_value().strip()
+        )
+
     @field_validator("provider_order", mode="before")
     @classmethod
     def _parse_provider_order(cls, value: Any) -> list[str]:

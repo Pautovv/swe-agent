@@ -18,9 +18,13 @@ dependencies = [
     "docker",
     "mcp",
     "langfuse",
+    "datasets",
     "typer",
     "rich",
 ]
+
+[project.scripts]
+swe-agent = "swe_agent.cli:app"
 
 [project.optional-dependencies]
 dev = [

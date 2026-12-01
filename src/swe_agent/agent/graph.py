@@ -28,6 +28,7 @@ from swe_agent.config import Settings
 from swe_agent.llm.client import LLMClient, ToolDefinition, UsageStats
 from swe_agent.mcp_integration.client import MCPManager
 from swe_agent.memory.procedural import load_procedural_memory
+from swe_agent.observability.tracing import AgentTracer
 from swe_agent.tools.core import (
     ApplySearchReplaceArgs,
     AstRepoMapArgs,
@@ -179,9 +180,11 @@ def build_agent_graph(
     config: AgentConfig | None = None,
     checkpointer: MemorySaver | None = None,
     mcp_manager: MCPManager | None = None,
+    tracer: AgentTracer | None = None,
 ) -> Any:
     """Build and compile the LangGraph StateGraph for the SWE-agent."""
     cfg = config or AgentConfig()
+    active_tracer = tracer or AgentTracer(None)
     effective_hitl = settings.hitl_enabled if cfg.hitl_enabled is None else cfg.hitl_enabled
     configured_max_steps = cfg.max_steps if cfg.max_steps is not None else settings.max_steps
 
@@ -199,6 +202,7 @@ def build_agent_graph(
         settings,
         effective_toolkit,
         strict_tools=cfg.strict_tools,
+        tracer=active_tracer,
     )
 
     # Static tools list constructed once and reused verbatim on every LLM call (Prompt Caching).
@@ -281,12 +285,17 @@ def build_agent_graph(
         if not should_compact(state["messages"], settings.compaction_token_threshold):
             return {}
 
-        compacted, delta_usage = await compact_messages(
-            state["messages"],
-            llm_client=llm_client,
-            settings=settings,
-            todo_items=state["todo"],
-        )
+        with active_tracer.span(
+            "graph:compact_context",
+            metadata={"step_count": state["step_count"]},
+        ) as span:
+            compacted, delta_usage = await compact_messages(
+                state["messages"],
+                llm_client=llm_client,
+                settings=settings,
+                todo_items=state["todo"],
+            )
+            span.update(output={"compacted_messages": len(compacted)})
         return {
             "messages": compacted,
             "compaction_count": state["compaction_count"] + 1,
@@ -302,12 +311,23 @@ def build_agent_graph(
                 "final_summary": state["final_summary"] or f"Stopped at max_steps={max_steps}.",
             }
 
-        response = await llm_client.complete(
-            state["messages"],
-            model=settings.orchestrator_model,
-            tools=static_tools,
-            strict_tools=cfg.strict_tools,
-        )
+        with active_tracer.span(
+            f"graph:agent_step:{state['step_count'] + 1}",
+            metadata={"model": settings.orchestrator_model},
+        ) as span:
+            response = await llm_client.complete(
+                state["messages"],
+                model=settings.orchestrator_model,
+                tools=static_tools,
+                strict_tools=cfg.strict_tools,
+            )
+            span.update(
+                output={
+                    "tool_calls": [tc.name for tc in response.tool_calls],
+                    "validation_errors": len(response.validation_errors),
+                    "usage": response.usage.model_dump(),
+                }
+            )
         new_usage = _merge_usage(state["total_usage"], response.usage)
         next_step = state["step_count"] + 1
         new_messages = copy.deepcopy(state["messages"])
@@ -497,6 +517,22 @@ def build_agent_graph(
         raise ValueError(f"Unsupported parallel tool: {name}")
 
     async def execute_tools(state: AgentState) -> dict[str, Any]:
+        tool_names = [tc["name"] for tc in state["pending_tool_calls"]]
+        with active_tracer.span(
+            f"graph:execute_tools:{state['step_count']}",
+            input_data={"tools": tool_names},
+        ) as span:
+            result = await _execute_tools_inner(state)
+            span.update(
+                output={
+                    "finished": result["finished"],
+                    "files_modified": result["files_modified_since_last_verification"],
+                    "last_verified": result["last_verification_passed"],
+                }
+            )
+            return result
+
+    async def _execute_tools_inner(state: AgentState) -> dict[str, Any]:
         pending = state["pending_tool_calls"]
         approved = bool(state["hitl_decision"].get("approved", True))
         reject_reason = state["hitl_decision"].get("reason") or "Rejected by user."

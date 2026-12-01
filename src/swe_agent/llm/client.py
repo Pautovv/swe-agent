@@ -247,9 +247,16 @@ def _serialize_raw_tool_calls(raw_tool_calls: Sequence[Any]) -> list[dict[str, A
 class LLMClient:
     """AsyncOpenAI wrapper configured for OpenRouter pinning and tool validation."""
 
-    def __init__(self, settings: Settings, client: AsyncOpenAI | None = None) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        client: AsyncOpenAI | None = None,
+        *,
+        tracer: Any | None = None,
+    ) -> None:
         self._settings = settings
         self._owns_client = client is None
+        self._tracer = tracer
 
         if client is not None:
             self._client = client
@@ -398,97 +405,123 @@ class LLMClient:
         working_messages = [dict(msg) for msg in messages]
         total_usage = UsageStats()
 
-        for attempt in range(retries + 1):
-            request_kwargs: dict[str, Any] = {
-                "model": target_model,
-                "messages": working_messages,
-            }
-            if serialized_tools is not None:
-                request_kwargs["tools"] = serialized_tools
-            if tool_choice is not None:
-                request_kwargs["tool_choice"] = tool_choice
-            if temperature is not None:
-                request_kwargs["temperature"] = temperature
-            if max_tokens is not None:
-                request_kwargs["max_tokens"] = max_tokens
-            if merged_extra_body is not None:
-                request_kwargs["extra_body"] = merged_extra_body
-
-            raw_response = await self._client.chat.completions.create(**request_kwargs)
-            total_usage = total_usage + parse_usage(_get_field(raw_response, "usage"))
-
-            choices = _get_field(raw_response, "choices")
-            if not choices:
-                raise LLMResponseError("LLM response contained no choices.")
-
-            choice = choices[0]
-            message = _get_field(choice, "message")
-            content = _get_field(message, "content")
-            raw_tool_calls = _get_field(message, "tool_calls") or []
-            finish_reason = _get_field(choice, "finish_reason")
-            response_model = _get_field(raw_response, "model") or target_model
-
-            validated_calls: list[ValidatedToolCall] = []
-            validation_errors: list[ToolCallValidationError] = []
-            results_in_order: list[ValidatedToolCall | ToolCallValidationError] = []
-
-            for raw_call in raw_tool_calls:
-                call_id = _get_field(raw_call, "id") or ""
-                function = _get_field(raw_call, "function")
-                tool_name = _get_field(function, "name") or ""
-                raw_args = _get_field(function, "arguments")
-                if raw_args is None:
-                    raw_args = ""
-
-                result = self.validate_tool_call(
-                    tool_call_id=call_id,
-                    tool_name=tool_name,
-                    raw_arguments=raw_args,
-                    tool_map=tool_map,
-                )
-                results_in_order.append(result)
-                if isinstance(result, ToolCallValidationError):
-                    validation_errors.append(result)
-                else:
-                    validated_calls.append(result)
-
-            if not validation_errors or attempt >= retries:
-                return LLMResponse(
-                    content=content,
-                    tool_calls=validated_calls,
-                    validation_errors=validation_errors,
-                    usage=total_usage,
-                    model=response_model,
-                    finish_reason=finish_reason,
-                    retries_used=attempt,
-                )
-
-            working_messages.append(
-                {
-                    "role": "assistant",
-                    "content": content,
-                    "tool_calls": _serialize_raw_tool_calls(raw_tool_calls),
-                }
+        if self._tracer is not None:
+            gen_cm = self._tracer.generation(
+                "llm_completion",
+                model=target_model,
+                input_data={"message_count": len(messages), "tool_count": len(tool_map)},
             )
-            for result in results_in_order:
-                if isinstance(result, ToolCallValidationError):
-                    working_messages.append(result.to_tool_message())
-                else:
-                    working_messages.append(
-                        {
-                            "role": "tool",
-                            "tool_call_id": result.id,
-                            "name": result.name,
-                            "content": json.dumps(
-                                {
-                                    "status": "deferred",
-                                    "message": (
-                                        "Execution deferred because sibling tool calls in this "
-                                        "turn had validation errors. Resubmit corrected calls."
-                                    ),
-                                }
-                            ),
-                        }
+        else:
+            gen_cm = None
+
+        gen_handle = gen_cm.__enter__() if gen_cm is not None else None
+        try:
+            for attempt in range(retries + 1):
+                request_kwargs: dict[str, Any] = {
+                    "model": target_model,
+                    "messages": working_messages,
+                }
+                if serialized_tools is not None:
+                    request_kwargs["tools"] = serialized_tools
+                if tool_choice is not None:
+                    request_kwargs["tool_choice"] = tool_choice
+                if temperature is not None:
+                    request_kwargs["temperature"] = temperature
+                if max_tokens is not None:
+                    request_kwargs["max_tokens"] = max_tokens
+                if merged_extra_body is not None:
+                    request_kwargs["extra_body"] = merged_extra_body
+
+                raw_response = await self._client.chat.completions.create(**request_kwargs)
+                total_usage = total_usage + parse_usage(_get_field(raw_response, "usage"))
+
+                choices = _get_field(raw_response, "choices")
+                if not choices:
+                    raise LLMResponseError("LLM response contained no choices.")
+
+                choice = choices[0]
+                message = _get_field(choice, "message")
+                content = _get_field(message, "content")
+                raw_tool_calls = _get_field(message, "tool_calls") or []
+                finish_reason = _get_field(choice, "finish_reason")
+                response_model = _get_field(raw_response, "model") or target_model
+
+                validated_calls: list[ValidatedToolCall] = []
+                validation_errors: list[ToolCallValidationError] = []
+                results_in_order: list[ValidatedToolCall | ToolCallValidationError] = []
+
+                for raw_call in raw_tool_calls:
+                    call_id = _get_field(raw_call, "id") or ""
+                    function = _get_field(raw_call, "function")
+                    tool_name = _get_field(function, "name") or ""
+                    raw_args = _get_field(function, "arguments")
+                    if raw_args is None:
+                        raw_args = ""
+
+                    result = self.validate_tool_call(
+                        tool_call_id=call_id,
+                        tool_name=tool_name,
+                        raw_arguments=raw_args,
+                        tool_map=tool_map,
                     )
+                    results_in_order.append(result)
+                    if isinstance(result, ToolCallValidationError):
+                        validation_errors.append(result)
+                    else:
+                        validated_calls.append(result)
+
+                if not validation_errors or attempt >= retries:
+                    llm_response = LLMResponse(
+                        content=content,
+                        tool_calls=validated_calls,
+                        validation_errors=validation_errors,
+                        usage=total_usage,
+                        model=response_model,
+                        finish_reason=finish_reason,
+                        retries_used=attempt,
+                    )
+                    if gen_handle is not None:
+                        gen_handle.record_usage(
+                            total_usage,
+                            model=response_model,
+                            output={
+                                "content_preview": (content or "")[:300],
+                                "tool_calls": [tc.name for tc in validated_calls],
+                                "validation_errors": len(validation_errors),
+                            },
+                            metadata={"retries_used": attempt, "finish_reason": finish_reason},
+                        )
+                    return llm_response
+
+                working_messages.append(
+                    {
+                        "role": "assistant",
+                        "content": content,
+                        "tool_calls": _serialize_raw_tool_calls(raw_tool_calls),
+                    }
+                )
+                for result in results_in_order:
+                    if isinstance(result, ToolCallValidationError):
+                        working_messages.append(result.to_tool_message())
+                    else:
+                        working_messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": result.id,
+                                "name": result.name,
+                                "content": json.dumps(
+                                    {
+                                        "status": "deferred",
+                                        "message": (
+                                            "Execution deferred because sibling tool calls in this "
+                                            "turn had validation errors. Resubmit corrected calls."
+                                        ),
+                                    }
+                                ),
+                            }
+                        )
+        finally:
+            if gen_cm is not None:
+                gen_cm.__exit__(None, None, None)
 
         raise LLMResponseError("Unexpected exit from completion retry loop.")
