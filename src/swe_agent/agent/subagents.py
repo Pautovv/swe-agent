@@ -25,6 +25,7 @@ from swe_agent.tools.guardrails import validate_workspace_path
 
 _VERIFICATION_CMD_RE = re.compile(
     r"(?:^|[;&|]\s*|\|\|\s*|&&\s*)"
+    r"(?:[A-Za-z_][A-Za-z0-9_]*=[^\s;&|]+\s+)*"
     r"(?:uv\s+run\s+|python3?\s+-m\s+)?"
     r"(?:pytest|ruff|unittest|mypy|flake8)\b",
     re.IGNORECASE,
@@ -369,17 +370,21 @@ class SubagentRunner:
                     available_tools=[t.name for t in tools],
                 )
 
+            serialized_calls = []
+            for tc in response.tool_calls:
+                item: dict[str, Any] = {
+                    "id": tc.id,
+                    "type": "function",
+                    "function": {"name": tc.name, "arguments": tc.raw_arguments},
+                }
+                if tc.extra_content is not None:
+                    item["extra_content"] = tc.extra_content
+                serialized_calls.append(item)
+
             assistant_msg: dict[str, Any] = {
                 "role": "assistant",
                 "content": response.content,
-                "tool_calls": [
-                    {
-                        "id": tc.id,
-                        "type": "function",
-                        "function": {"name": tc.name, "arguments": tc.raw_arguments},
-                    }
-                    for tc in response.tool_calls
-                ],
+                "tool_calls": serialized_calls,
             }
             local_messages.append(assistant_msg)
 

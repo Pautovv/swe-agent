@@ -202,7 +202,7 @@ async def evaluate_single_task(
     llm_client: LLMClient | None = None,
     repo_path_override: Path | None = None,
     sandbox_factory: Callable[[Path], Any] | None = None,
-    sandbox_image: str = "python:3.12-slim",
+    sandbox_image: str = "swe-agent-sandbox:latest",
 ) -> tuple[str, TaskEvalMetrics]:
     """Run the SWE-agent on one task and return (git_diff, TaskEvalMetrics)."""
     agent_cfg = get_ablation_config(preset, max_steps=settings.max_steps)
@@ -311,7 +311,7 @@ async def run_ablation_benchmark(
     output_dir: Path = Path("eval_results"),
     work_dir: Path = Path(".eval_workspaces"),
     tasks: Sequence[SWEBenchTask] | None = None,
-    sandbox_image: str = "python:3.12-slim",
+    sandbox_image: str = "swe-agent-sandbox:latest",
 ) -> list[TaskEvalMetrics]:
     """Run an ablation preset over SWE-bench Lite tasks and persist JSONL outputs."""
     selected_tasks = (

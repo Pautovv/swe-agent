@@ -7,7 +7,9 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
+import httpx
 import pytest
+from openai import BadRequestError, RateLimitError
 from pydantic import BaseModel, Field
 
 from swe_agent.config import Settings
@@ -404,3 +406,42 @@ def test_parse_usage_variants() -> None:
     assert empty.completion_tokens == 0
     assert empty.cached_tokens == 0
     assert empty.cache_hit_rate == 0.0
+
+
+async def test_rate_limit_backoff_and_strict_fallback() -> None:
+    settings = Settings(_env_file=None)
+    tool = ToolDefinition(name="grep", description="Search", args_model=GrepArgs, strict=True)
+
+    dummy_req = httpx.Request("POST", "https://example.com/v1/chat/completions")
+    bad_req = BadRequestError(
+        "strict not supported",
+        response=httpx.Response(400, request=dummy_req),
+        body=None,
+    )
+    rate_lim = RateLimitError(
+        "rate limit",
+        response=httpx.Response(429, request=dummy_req),
+        body=None,
+    )
+    ok_resp = _make_chat_response(
+        tool_calls=[("c_ok", "grep", '{"pattern": "hello"}')],
+        usage=SimpleNamespace(prompt_tokens=20, completion_tokens=5),
+    )
+
+    mock_openai = _make_mock_openai([bad_req, rate_lim, ok_resp])
+    llm = LLMClient(
+        settings,
+        client=mock_openai,
+        rate_limit_max_retries=2,
+        rate_limit_base_delay=0.001,
+    )
+
+    result = await llm.complete([{"role": "user", "content": "search"}], tools=[tool])
+    assert len(result.tool_calls) == 1
+    assert result.tool_calls[0].arguments == {"pattern": "hello"}
+    assert mock_openai.chat.completions.create.await_count == 3
+
+    first_tools = mock_openai.chat.completions.create.call_args_list[0].kwargs["tools"]
+    second_tools = mock_openai.chat.completions.create.call_args_list[1].kwargs["tools"]
+    assert first_tools[0]["function"].get("strict") is True
+    assert "strict" not in second_tools[0]["function"]

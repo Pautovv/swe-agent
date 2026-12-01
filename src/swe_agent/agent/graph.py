@@ -333,21 +333,25 @@ def build_agent_graph(
         new_messages = copy.deepcopy(state["messages"])
 
         if response.validation_errors:
-            raw_calls = [
-                {
+            raw_calls = []
+            for tc in response.tool_calls:
+                item: dict[str, Any] = {
                     "id": tc.id,
                     "type": "function",
                     "function": {"name": tc.name, "arguments": tc.raw_arguments},
                 }
-                for tc in response.tool_calls
-            ] + [
-                {
+                if tc.extra_content is not None:
+                    item["extra_content"] = tc.extra_content
+                raw_calls.append(item)
+            for err in response.validation_errors:
+                err_item: dict[str, Any] = {
                     "id": err.tool_call_id,
                     "type": "function",
                     "function": {"name": err.tool_name, "arguments": err.raw_arguments},
                 }
-                for err in response.validation_errors
-            ]
+                if err.extra_content is not None:
+                    err_item["extra_content"] = err.extra_content
+                raw_calls.append(err_item)
             new_messages.append(
                 {
                     "role": "assistant",
@@ -429,21 +433,26 @@ def build_agent_graph(
                 "name": tc.name,
                 "arguments": tc.arguments,
                 "raw_arguments": tc.raw_arguments,
+                "extra_content": tc.extra_content,
             }
             for tc in response.tool_calls
         ]
+        assistant_tool_calls: list[dict[str, Any]] = []
+        for tc in response.tool_calls:
+            item: dict[str, Any] = {
+                "id": tc.id,
+                "type": "function",
+                "function": {"name": tc.name, "arguments": tc.raw_arguments},
+            }
+            if tc.extra_content is not None:
+                item["extra_content"] = tc.extra_content
+            assistant_tool_calls.append(item)
+
         new_messages.append(
             {
                 "role": "assistant",
                 "content": response.content,
-                "tool_calls": [
-                    {
-                        "id": tc.id,
-                        "type": "function",
-                        "function": {"name": tc.name, "arguments": tc.raw_arguments},
-                    }
-                    for tc in response.tool_calls
-                ],
+                "tool_calls": assistant_tool_calls,
             }
         )
         return {

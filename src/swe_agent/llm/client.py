@@ -2,12 +2,20 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import json
 from collections.abc import Mapping, Sequence
+from contextlib import suppress
 from typing import Any, Literal
 
-from openai import AsyncOpenAI
+from openai import (
+    APIConnectionError,
+    AsyncOpenAI,
+    BadRequestError,
+    InternalServerError,
+    RateLimitError,
+)
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from swe_agent.config import Settings
@@ -176,6 +184,7 @@ class ValidatedToolCall(BaseModel):
     raw_arguments: str
     arguments: dict[str, Any]
     parsed_model: BaseModel
+    extra_content: dict[str, Any] | None = None
 
 
 class ToolCallValidationError(BaseModel):
@@ -187,6 +196,7 @@ class ToolCallValidationError(BaseModel):
     error_type: Literal["unknown_tool", "invalid_json", "schema_validation"]
     message: str
     details: list[dict[str, Any]] = Field(default_factory=list)
+    extra_content: dict[str, Any] | None = None
 
     def to_tool_message(self) -> dict[str, Any]:
         """Format this validation error as an OpenAI tool-role feedback message."""
@@ -221,6 +231,13 @@ class LLMResponse(BaseModel):
     retries_used: int = 0
 
 
+def _extract_extra_content(call: Any) -> dict[str, Any] | None:
+    extra = _get_field(call, "extra_content")
+    if isinstance(extra, Mapping):
+        return dict(extra)
+    return None
+
+
 def _serialize_raw_tool_calls(raw_tool_calls: Sequence[Any]) -> list[dict[str, Any]]:
     """Convert SDK tool call objects into plain Chat Completions assistant dicts."""
     serialized: list[dict[str, Any]] = []
@@ -231,16 +248,18 @@ def _serialize_raw_tool_calls(raw_tool_calls: Sequence[Any]) -> list[dict[str, A
         arguments = _get_field(function, "arguments")
         if arguments is None:
             arguments = ""
-        serialized.append(
-            {
-                "id": call_id,
-                "type": "function",
-                "function": {
-                    "name": name,
-                    "arguments": arguments,
-                },
-            }
-        )
+        item: dict[str, Any] = {
+            "id": call_id,
+            "type": "function",
+            "function": {
+                "name": name,
+                "arguments": arguments,
+            },
+        }
+        extra_content = _extract_extra_content(call)
+        if extra_content is not None:
+            item["extra_content"] = extra_content
+        serialized.append(item)
     return serialized
 
 
@@ -253,20 +272,26 @@ class LLMClient:
         client: AsyncOpenAI | None = None,
         *,
         tracer: Any | None = None,
+        rate_limit_max_retries: int = 5,
+        rate_limit_base_delay: float = 2.0,
     ) -> None:
         self._settings = settings
         self._owns_client = client is None
         self._tracer = tracer
+        self._rate_limit_max_retries = rate_limit_max_retries
+        self._rate_limit_base_delay = rate_limit_base_delay
 
         if client is not None:
             self._client = client
             return
 
         default_headers: dict[str, str] = {}
-        if settings.openrouter_site_url:
-            default_headers["HTTP-Referer"] = settings.openrouter_site_url
-        if settings.openrouter_app_name:
-            default_headers["X-Title"] = settings.openrouter_app_name
+        is_openrouter = "openrouter.ai" in settings.openrouter_base_url.lower()
+        if is_openrouter:
+            if settings.openrouter_site_url:
+                default_headers["HTTP-Referer"] = settings.openrouter_site_url
+            if settings.openrouter_app_name:
+                default_headers["X-Title"] = settings.openrouter_app_name
 
         self._client = AsyncOpenAI(
             api_key=settings.openrouter_api_key.get_secret_value(),
@@ -304,6 +329,7 @@ class LLMClient:
         tool_name: str,
         raw_arguments: str,
         tool_map: Mapping[str, ToolDefinition],
+        extra_content: dict[str, Any] | None = None,
     ) -> ValidatedToolCall | ToolCallValidationError:
         """Validate raw JSON arguments from a model tool call against its Pydantic model."""
         tool_def = tool_map.get(tool_name)
@@ -316,6 +342,7 @@ class LLMClient:
                 error_type="unknown_tool",
                 message=f"Unknown tool '{tool_name}'. Available tools: {available}",
                 details=[{"available_tools": available}],
+                extra_content=extra_content,
             )
 
         try:
@@ -328,6 +355,7 @@ class LLMClient:
                 error_type="invalid_json",
                 message=f"Invalid JSON arguments for tool '{tool_name}': {exc.msg}",
                 details=[{"pos": exc.pos, "lineno": exc.lineno, "colno": exc.colno}],
+                extra_content=extra_content,
             )
 
         if not isinstance(parsed, dict):
@@ -340,6 +368,7 @@ class LLMClient:
                     f"Tool '{tool_name}' arguments must decode to a JSON object, "
                     f"got {type(parsed).__name__}."
                 ),
+                extra_content=extra_content,
             )
 
         try:
@@ -361,6 +390,7 @@ class LLMClient:
                 error_type="schema_validation",
                 message=f"Schema validation failed for tool '{tool_name}': {summary}",
                 details=details,
+                extra_content=extra_content,
             )
 
         return ValidatedToolCall(
@@ -369,7 +399,54 @@ class LLMClient:
             raw_arguments=raw_arguments,
             arguments=validated_model.model_dump(),
             parsed_model=validated_model,
+            extra_content=extra_content,
         )
+
+    async def _create_completion_with_backoff(
+        self,
+        request_kwargs: dict[str, Any],
+        *,
+        fallback_non_strict_tools: list[dict[str, Any]] | None = None,
+    ) -> Any:
+        """Execute chat.completions.create with 429/5xx backoff and strict->non-strict fallback."""
+        current_kwargs = dict(request_kwargs)
+        used_strict_fallback = False
+
+        for retry_idx in range(self._rate_limit_max_retries + 1):
+            try:
+                return await self._client.chat.completions.create(**current_kwargs)
+            except BadRequestError:
+                has_strict = any(
+                    isinstance(t, Mapping)
+                    and isinstance(t.get("function"), Mapping)
+                    and t["function"].get("strict") is True
+                    for t in (current_kwargs.get("tools") or ())
+                )
+                if (
+                    has_strict
+                    and not used_strict_fallback
+                    and fallback_non_strict_tools is not None
+                ):
+                    used_strict_fallback = True
+                    current_kwargs["tools"] = fallback_non_strict_tools
+                    continue
+                raise
+            except (RateLimitError, InternalServerError, APIConnectionError) as exc:
+                if retry_idx >= self._rate_limit_max_retries:
+                    raise
+                delay = min(self._rate_limit_base_delay * (2**retry_idx), 35.0)
+                response = getattr(exc, "response", None)
+                retry_after = (
+                    response.headers.get("retry-after")
+                    if response is not None and hasattr(response, "headers")
+                    else None
+                )
+                if retry_after is not None:
+                    with suppress(ValueError):
+                        delay = max(delay, min(float(retry_after), 60.0))
+                await asyncio.sleep(delay)
+
+        raise LLMResponseError("Exhausted transport retries.")
 
     async def complete(
         self,
@@ -397,6 +474,11 @@ class LLMClient:
         tool_map: dict[str, ToolDefinition] = {tool.name: tool for tool in (tools or ())}
         serialized_tools = (
             [tool.to_openai_tool(strict_override=strict_tools) for tool in tools]
+            if tools
+            else None
+        )
+        fallback_non_strict_tools = (
+            [tool.to_openai_tool(strict_override=False) for tool in tools]
             if tools
             else None
         )
@@ -432,7 +514,10 @@ class LLMClient:
                 if merged_extra_body is not None:
                     request_kwargs["extra_body"] = merged_extra_body
 
-                raw_response = await self._client.chat.completions.create(**request_kwargs)
+                raw_response = await self._create_completion_with_backoff(
+                    request_kwargs,
+                    fallback_non_strict_tools=fallback_non_strict_tools,
+                )
                 total_usage = total_usage + parse_usage(_get_field(raw_response, "usage"))
 
                 choices = _get_field(raw_response, "choices")
@@ -457,12 +542,14 @@ class LLMClient:
                     raw_args = _get_field(function, "arguments")
                     if raw_args is None:
                         raw_args = ""
+                    extra_content = _extract_extra_content(raw_call)
 
                     result = self.validate_tool_call(
                         tool_call_id=call_id,
                         tool_name=tool_name,
                         raw_arguments=raw_args,
                         tool_map=tool_map,
+                        extra_content=extra_content,
                     )
                     results_in_order.append(result)
                     if isinstance(result, ToolCallValidationError):

@@ -236,7 +236,7 @@ def run_cmd(
     sandbox_image: Annotated[
         str,
         typer.Option("--sandbox-image", help="Docker image for isolated sandbox."),
-    ] = "python:3.12-slim",
+    ] = "swe-agent-sandbox:latest",
 ) -> None:
     """Run the autonomous SWE agent interactively on a local repository."""
     if config not in ("baseline", "context_eng", "full"):
@@ -290,7 +290,7 @@ def eval_cmd(
     sandbox_image: Annotated[
         str,
         typer.Option("--sandbox-image", help="Docker image for evaluation sandboxes."),
-    ] = "python:3.12-slim",
+    ] = "swe-agent-sandbox:latest",
 ) -> None:
     """Run SWE-bench Lite ablation study for a given configuration."""
     if config not in ("baseline", "context_eng", "full"):

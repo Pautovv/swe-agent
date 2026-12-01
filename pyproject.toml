@@ -53,6 +53,7 @@ markers = ["docker: integration tests requiring a running Docker daemon"]
 target-version = "py311"
 line-length = 100
 src = ["src", "tests"]
+extend-exclude = [".eval_workspaces", "eval_results"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM"]
