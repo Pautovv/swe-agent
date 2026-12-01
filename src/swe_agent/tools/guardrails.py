@@ -20,6 +20,11 @@ class ToolRiskLevel(StrEnum):
 TOOL_CLASSIFICATION: dict[str, ToolRiskLevel] = {
     "ast_repo_map": ToolRiskLevel.READ_ONLY,
     "smart_read_file": ToolRiskLevel.READ_ONLY,
+    "grep_search": ToolRiskLevel.READ_ONLY,
+    "git_read_only": ToolRiskLevel.READ_ONLY,
+    "manage_todo": ToolRiskLevel.READ_ONLY,
+    "finish_task": ToolRiskLevel.READ_ONLY,
+    "spawn_subagent": ToolRiskLevel.READ_ONLY,
     "apply_search_replace": ToolRiskLevel.MUTATING,
     "run_bash": ToolRiskLevel.DESTRUCTIVE,
 }
