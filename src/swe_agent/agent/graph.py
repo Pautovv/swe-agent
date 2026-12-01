@@ -26,6 +26,7 @@ from swe_agent.agent.subagents import (
 )
 from swe_agent.config import Settings
 from swe_agent.llm.client import LLMClient, ToolDefinition, UsageStats
+from swe_agent.mcp_integration.client import MCPManager
 from swe_agent.memory.procedural import load_procedural_memory
 from swe_agent.tools.core import (
     ApplySearchReplaceArgs,
@@ -49,7 +50,9 @@ STATIC_SYSTEM_PROMPT = (
     "4. Before calling `finish_task`, you MUST verify your changes with `pytest` and/or `ruff` "
     '(either via `run_bash` or `spawn_subagent(role="verifier", ...)`), and ensure all checks '
     "pass with exit code 0.\n"
-    "5. Never attempt to bypass sandbox or guardrail restrictions."
+    "5. If MCP tools are available, call `activate_mcp_server` first to discover tool schemas, "
+    "then invoke them via `call_mcp_tool`.\n"
+    "6. Never attempt to bypass sandbox or guardrail restrictions."
 )
 
 
@@ -59,6 +62,7 @@ class AgentConfig(BaseModel):
     enable_context_engineering: bool = True
     enable_subagents: bool = True
     enable_evaluator_loop: bool = True
+    enable_mcp: bool = True
     hitl_enabled: bool | None = None
     max_steps: int | None = None
     strict_tools: bool = False
@@ -81,6 +85,26 @@ class FinishTaskArgs(BaseModel):
     """Arguments for finish_task."""
 
     summary: str = Field(min_length=1, description="Concise summary of changes and verification.")
+
+
+class ActivateMCPServerArgs(BaseModel):
+    """Arguments for activate_mcp_server."""
+
+    server_name: str = Field(
+        min_length=1,
+        description="MCP server name to activate (e.g. 'git', 'docs').",
+    )
+
+
+class CallMCPToolArgs(BaseModel):
+    """Arguments for call_mcp_tool."""
+
+    server_name: str = Field(min_length=1, description="Name of an active MCP server.")
+    tool_name: str = Field(min_length=1, description="Name of the tool on that MCP server.")
+    arguments: dict[str, Any] = Field(
+        default_factory=dict,
+        description="JSON object of arguments matching the tool's discovered input_schema.",
+    )
 
 
 class AgentState(TypedDict):
@@ -154,6 +178,7 @@ def build_agent_graph(
     *,
     config: AgentConfig | None = None,
     checkpointer: MemorySaver | None = None,
+    mcp_manager: MCPManager | None = None,
 ) -> Any:
     """Build and compile the LangGraph StateGraph for the SWE-agent."""
     cfg = config or AgentConfig()
@@ -210,6 +235,31 @@ def build_agent_graph(
                 args_model=SpawnSubagentArgs,
                 strict=cfg.strict_tools,
             )
+        )
+
+    mcp_enabled = cfg.enable_context_engineering and cfg.enable_mcp and mcp_manager is not None
+    if mcp_enabled:
+        static_tools.extend(
+            [
+                ToolDefinition(
+                    name="activate_mcp_server",
+                    description=(
+                        "Lazily connect to a configured MCP server (e.g. 'git', 'docs') and "
+                        "return its tool descriptions and JSON schemas as a tool result."
+                    ),
+                    args_model=ActivateMCPServerArgs,
+                    strict=cfg.strict_tools,
+                ),
+                ToolDefinition(
+                    name="call_mcp_tool",
+                    description=(
+                        "Invoke a tool on an already activated MCP server using its discovered "
+                        "JSON schema."
+                    ),
+                    args_model=CallMCPToolArgs,
+                    strict=False,
+                ),
+            ]
         )
 
     async def init_context(state: AgentState) -> dict[str, Any]:
@@ -434,6 +484,16 @@ def build_agent_graph(
                 return "Error: sub-agents are disabled by AgentConfig.", None
             result = await subagent_runner.run(SpawnSubagentArgs.model_validate(args))
             return result.summary, result
+        if name == "call_mcp_tool":
+            if not mcp_enabled or mcp_manager is None:
+                return "Error: MCP integration is disabled or not configured.", None
+            parsed_mcp = CallMCPToolArgs.model_validate(args)
+            out = await mcp_manager.call_tool(
+                parsed_mcp.server_name,
+                parsed_mcp.tool_name,
+                parsed_mcp.arguments,
+            )
+            return out, None
         raise ValueError(f"Unsupported parallel tool: {name}")
 
     async def execute_tools(state: AgentState) -> dict[str, Any]:
@@ -450,13 +510,16 @@ def build_agent_graph(
         new_usage = dict(state["total_usage"])
         max_steps = state["max_steps"] or configured_max_steps
 
+        has_mcp_activation = any(tc["name"] == "activate_mcp_server" for tc in pending)
+        sequential_only = {"manage_todo", "finish_task", "activate_mcp_server"}
+        if has_mcp_activation:
+            sequential_only.add("call_mcp_tool")
+
         parallel_indices = [
             idx
             for idx, tc in enumerate(pending)
-            if tc["name"] == "spawn_subagent" or (
-                is_read_only_tool(tc["name"])
-                and tc["name"] not in ("manage_todo", "finish_task")
-            )
+            if tc["name"] == "spawn_subagent"
+            or (is_read_only_tool(tc["name"]) and tc["name"] not in sequential_only)
         ]
 
         parallel_outputs: dict[int, tuple[str, SubagentResult | None]] = {}
@@ -508,6 +571,22 @@ def build_agent_graph(
                 parsed_todo = ManageTodoArgs.model_validate(args)
                 new_todo = [item.model_dump() for item in parsed_todo.items]
                 content = "TODO plan updated."
+            elif name == "activate_mcp_server":
+                if not mcp_enabled or mcp_manager is None:
+                    content = "Error: MCP integration is disabled or not configured."
+                else:
+                    parsed_act = ActivateMCPServerArgs.model_validate(args)
+                    content = await mcp_manager.activate_server(parsed_act.server_name)
+            elif name == "call_mcp_tool":
+                if not mcp_enabled or mcp_manager is None:
+                    content = "Error: MCP integration is disabled or not configured."
+                else:
+                    parsed_call = CallMCPToolArgs.model_validate(args)
+                    content = await mcp_manager.call_tool(
+                        parsed_call.server_name,
+                        parsed_call.tool_name,
+                        parsed_call.arguments,
+                    )
             elif name == "apply_search_replace":
                 parsed_patch = ApplySearchReplaceArgs.model_validate(args)
                 content = await asyncio.to_thread(

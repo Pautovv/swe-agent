@@ -25,6 +25,8 @@ TOOL_CLASSIFICATION: dict[str, ToolRiskLevel] = {
     "manage_todo": ToolRiskLevel.READ_ONLY,
     "finish_task": ToolRiskLevel.READ_ONLY,
     "spawn_subagent": ToolRiskLevel.READ_ONLY,
+    "activate_mcp_server": ToolRiskLevel.READ_ONLY,
+    "call_mcp_tool": ToolRiskLevel.READ_ONLY,
     "apply_search_replace": ToolRiskLevel.MUTATING,
     "run_bash": ToolRiskLevel.DESTRUCTIVE,
 }

@@ -10,8 +10,10 @@ from swe_agent.agent.compaction import (
 )
 from swe_agent.agent.graph import (
     STATIC_SYSTEM_PROMPT,
+    ActivateMCPServerArgs,
     AgentConfig,
     AgentState,
+    CallMCPToolArgs,
     FinishTaskArgs,
     ManageTodoArgs,
     TodoItem,
@@ -26,8 +28,10 @@ from swe_agent.agent.subagents import (
 )
 
 __all__ = [
+    "ActivateMCPServerArgs",
     "AgentConfig",
     "AgentState",
+    "CallMCPToolArgs",
     "FinishTaskArgs",
     "ManageTodoArgs",
     "STATIC_SYSTEM_PROMPT",
