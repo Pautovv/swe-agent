@@ -81,9 +81,9 @@ Live benchmark on `princeton-nlp/SWE-bench_Lite` (`--seed 42`, `--limit 10`, `--
 
 | Config | Tasks | Pass@1 | Avg Tokens | Token Reduction | Cache Hit Rate | Avg Cost (USD) | Avg Steps |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `baseline` | 9 | 0.0% (0/9) | 551,534 | 0.0% | 77.1% | $0.0241 | 39.7 |
-| `context_eng` | 10 | 0.0% (0/10) | 246,760 | +55.3% | 60.9% | $0.0141 | 29.8 |
-| `full` | 7 | 14.3% (1/7) | 406,651 | +26.3% | 67.2% | $0.0211 | 37.7 |
+| `baseline` | 10 | 0.0% (0/10) | 533,036 | 0.0% | 76.2% | $0.0236 | 39.7 |
+| `context_eng` | 10 | 0.0% (0/10) | 246,760 | +53.7% | 60.9% | $0.0141 | 29.8 |
+| `full` | 10 | 10.0% (1/10) | 403,790 | +24.2% | 64.2% | $0.0218 | 38.4 |
 
 ### Reproducing the Ablation Study
 
