@@ -459,6 +459,24 @@ wheels = [
 ]
 
 [[package]]
+name = "fastapi"
+version = "0.165.2"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "annotated-doc" },
+    { name = "anyio" },
+    { name = "opentelemetry-api" },
+    { name = "pydantic" },
+    { name = "starlette" },
+    { name = "typing-extensions" },
+    { name = "typing-inspection" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/a4/c9/de721ad29209ed50c8a364d119462c02ff49e53c9116f31586f2b8443766/fastapi-0.165.2.tar.gz", hash = "sha256:ffafd88c235d7b710f37f4192ad1cb66ec893ca58dc4af7df7d40914ea703f16", size = 558982, upload-time = "2026-12-05T12:53:15.935Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/47/8b/384714796410f3b953ecd5487ba70d0df8ee5dd9021dd9165e598f962e16/fastapi-0.165.2-py3-none-any.whl", hash = "sha256:152bb705f68001b485d84082cd542b33629515ec6c17038e4bc868581de8a8c1", size = 160295, upload-time = "2026-12-05T12:53:14.663Z" },
+]
+
+[[package]]
 name = "filelock"
 version = "4.3.2"
 source = { registry = "https://pypi.org/simple" }
@@ -2309,6 +2327,7 @@ source = { editable = "." }
 dependencies = [
     { name = "datasets" },
     { name = "docker" },
+    { name = "fastapi" },
     { name = "langfuse" },
     { name = "langgraph" },
     { name = "mcp" },
@@ -2320,6 +2339,7 @@ dependencies = [
     { name = "tree-sitter" },
     { name = "tree-sitter-python" },
     { name = "typer" },
+    { name = "uvicorn" },
 ]
 
 [package.optional-dependencies]
@@ -2340,6 +2360,7 @@ dev = [
 requires-dist = [
     { name = "datasets" },
     { name = "docker" },
+    { name = "fastapi" },
     { name = "langfuse" },
     { name = "langgraph" },
     { name = "mcp" },
@@ -2354,6 +2375,7 @@ requires-dist = [
     { name = "tree-sitter" },
     { name = "tree-sitter-python" },
     { name = "typer" },
+    { name = "uvicorn" },
 ]
 provides-extras = ["dev"]
 

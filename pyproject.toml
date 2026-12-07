@@ -21,6 +21,8 @@ dependencies = [
     "datasets",
     "typer",
     "rich",
+    "fastapi",
+    "uvicorn",
 ]
 
 [project.scripts]

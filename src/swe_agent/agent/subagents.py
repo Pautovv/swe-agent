@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import os
 import re
 import subprocess
+import time
+import uuid
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any, Literal
 
@@ -192,6 +196,21 @@ def _run_git_read_only(repo_root: Path, args: GitReadOnlyArgs) -> str:
     return output
 
 
+EventCallback = Callable[[str, dict[str, Any]], Awaitable[None] | None]
+
+
+async def _emit_event(
+    on_event: EventCallback | None,
+    event_type: str,
+    data: dict[str, Any],
+) -> None:
+    if on_event is None:
+        return
+    maybe_coro = on_event(event_type, data)
+    if inspect.isawaitable(maybe_coro):
+        await maybe_coro
+
+
 class SubagentRunner:
     """Executes explorer and verifier sub-agents in isolated local contexts."""
 
@@ -204,6 +223,7 @@ class SubagentRunner:
         max_steps: int = 6,
         strict_tools: bool = False,
         tracer: Any | None = None,
+        on_event: EventCallback | None = None,
     ) -> None:
         self._llm_client = llm_client
         self._settings = settings
@@ -211,6 +231,7 @@ class SubagentRunner:
         self._max_steps = max_steps
         self._strict_tools = strict_tools
         self._tracer = tracer
+        self._on_event = on_event
 
     def get_explorer_tools(self) -> list[ToolDefinition]:
         """Return strictly read-only tools for the explorer sub-agent."""
@@ -302,8 +323,26 @@ class SubagentRunner:
             verified = out.startswith("[exit_code: 0]")
         return out, verified
 
-    async def run(self, args: SpawnSubagentArgs) -> SubagentResult:
+    async def run(
+        self,
+        args: SpawnSubagentArgs,
+        *,
+        call_id: str | None = None,
+        step: int | None = None,
+    ) -> SubagentResult:
         """Run a sub-agent in an isolated local message history on fast_model."""
+        effective_id = call_id or uuid.uuid4().hex[:12]
+        started = time.perf_counter()
+        await _emit_event(
+            self._on_event,
+            "subagent_start",
+            {
+                "call_id": effective_id,
+                "role": args.role,
+                "task_description": args.task_description,
+                "step": step,
+            },
+        )
         if self._tracer is not None:
             with self._tracer.span(
                 f"subagent:{args.role}",
@@ -318,8 +357,25 @@ class SubagentRunner:
                         "verification_passed": result.verification_passed,
                     }
                 )
-                return result
-        return await self._run_isolated(args)
+        else:
+            result = await self._run_isolated(args)
+
+        duration_ms = round((time.perf_counter() - started) * 1000.0, 2)
+        await _emit_event(
+            self._on_event,
+            "subagent_end",
+            {
+                "call_id": effective_id,
+                "role": args.role,
+                "task_description": args.task_description,
+                "summary": result.summary,
+                "steps_used": result.steps_used,
+                "verification_passed": result.verification_passed,
+                "duration_ms": duration_ms,
+                "step": step,
+            },
+        )
+        return result
 
     async def _run_isolated(self, args: SpawnSubagentArgs) -> SubagentResult:
         is_explorer = args.role == "explorer"

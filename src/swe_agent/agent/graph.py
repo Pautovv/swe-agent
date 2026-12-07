@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import inspect
 import json
-from collections.abc import Mapping
+import time
+from collections.abc import Awaitable, Callable, Mapping
 from typing import Any, Literal, TypedDict
 
 from langgraph.checkpoint.memory import MemorySaver
@@ -172,6 +174,21 @@ def _normalize_hitl_decision(raw: Any) -> dict[str, Any]:
     return {"approved": False, "reason": "Invalid HITL confirmation payload."}
 
 
+EventCallback = Callable[[str, dict[str, Any]], Awaitable[None] | None]
+
+
+async def _emit_event(
+    on_event: EventCallback | None,
+    event_type: str,
+    data: dict[str, Any],
+) -> None:
+    if on_event is None:
+        return
+    maybe_coro = on_event(event_type, data)
+    if inspect.isawaitable(maybe_coro):
+        await maybe_coro
+
+
 def build_agent_graph(
     llm_client: LLMClient,
     settings: Settings,
@@ -181,6 +198,7 @@ def build_agent_graph(
     checkpointer: MemorySaver | None = None,
     mcp_manager: MCPManager | None = None,
     tracer: AgentTracer | None = None,
+    on_event: EventCallback | None = None,
 ) -> Any:
     """Build and compile the LangGraph StateGraph for the SWE-agent."""
     cfg = config or AgentConfig()
@@ -203,6 +221,7 @@ def build_agent_graph(
         effective_toolkit,
         strict_tools=cfg.strict_tools,
         tracer=active_tracer,
+        on_event=on_event,
     )
 
     # Static tools list constructed once and reused verbatim on every LLM call (Prompt Caching).
@@ -296,9 +315,20 @@ def build_agent_graph(
                 todo_items=state["todo"],
             )
             span.update(output={"compacted_messages": len(compacted)})
+        new_compaction_count = state["compaction_count"] + 1
+        await _emit_event(
+            on_event,
+            "compaction",
+            {
+                "compaction_count": new_compaction_count,
+                "before_messages": len(state["messages"]),
+                "after_messages": len(compacted),
+                "step": state["step_count"],
+            },
+        )
         return {
             "messages": compacted,
-            "compaction_count": state["compaction_count"] + 1,
+            "compaction_count": new_compaction_count,
             "total_usage": _merge_usage(state["total_usage"], delta_usage),
         }
 
@@ -311,16 +341,34 @@ def build_agent_graph(
                 "final_summary": state["final_summary"] or f"Stopped at max_steps={max_steps}.",
             }
 
+        step_num = state["step_count"] + 1
+        await _emit_event(on_event, "step", {"step": step_num, "status": "started"})
+
+        async def _on_token(kind: str, text: str) -> None:
+            if kind == "thinking":
+                await _emit_event(on_event, "thinking_delta", {"text": text, "step": step_num})
+            else:
+                await _emit_event(on_event, "token", {"text": text, "step": step_num})
+
         with active_tracer.span(
-            f"graph:agent_step:{state['step_count'] + 1}",
+            f"graph:agent_step:{step_num}",
             metadata={"model": settings.orchestrator_model},
         ) as span:
-            response = await llm_client.complete(
-                state["messages"],
-                model=settings.orchestrator_model,
-                tools=static_tools,
-                strict_tools=cfg.strict_tools,
-            )
+            if on_event is not None:
+                response = await llm_client.complete(
+                    state["messages"],
+                    model=settings.orchestrator_model,
+                    tools=static_tools,
+                    strict_tools=cfg.strict_tools,
+                    on_token=_on_token,
+                )
+            else:
+                response = await llm_client.complete(
+                    state["messages"],
+                    model=settings.orchestrator_model,
+                    tools=static_tools,
+                    strict_tools=cfg.strict_tools,
+                )
             span.update(
                 output={
                     "tool_calls": [tc.name for tc in response.tool_calls],
@@ -330,6 +378,16 @@ def build_agent_graph(
             )
         new_usage = _merge_usage(state["total_usage"], response.usage)
         next_step = state["step_count"] + 1
+        await _emit_event(
+            on_event,
+            "step",
+            {
+                "step": next_step,
+                "status": "completed",
+                "tool_calls": [tc.name for tc in response.tool_calls],
+                "usage": new_usage,
+            },
+        )
         new_messages = copy.deepcopy(state["messages"])
 
         if response.validation_errors:
@@ -493,37 +551,68 @@ def build_agent_graph(
         )
         return {"hitl_decision": _normalize_hitl_decision(raw_decision)}
 
-    async def _run_parallel_call(tc: dict[str, Any]) -> tuple[str, SubagentResult | None]:
+    async def _run_parallel_call(
+        tc: dict[str, Any],
+        *,
+        step_num: int,
+    ) -> tuple[str, SubagentResult | None]:
         name = tc["name"]
+        call_id = tc["id"]
         args = tc["arguments"]
+        if name == "spawn_subagent":
+            if not cfg.enable_subagents:
+                return "Error: sub-agents are disabled by AgentConfig.", None
+            result = await subagent_runner.run(
+                SpawnSubagentArgs.model_validate(args),
+                call_id=call_id,
+                step=step_num,
+            )
+            return result.summary, result
+
+        await _emit_event(
+            on_event,
+            "tool_start",
+            {"call_id": call_id, "name": name, "arguments": args, "step": step_num},
+        )
+        t0 = time.perf_counter()
         if name == "ast_repo_map":
             out = await asyncio.to_thread(
                 effective_toolkit.ast_repo_map,
                 AstRepoMapArgs.model_validate(args),
             )
-            return out, None
-        if name == "smart_read_file":
+        elif name == "smart_read_file":
             out = await asyncio.to_thread(
                 effective_toolkit.smart_read_file,
                 SmartReadFileArgs.model_validate(args),
             )
-            return out, None
-        if name == "spawn_subagent":
-            if not cfg.enable_subagents:
-                return "Error: sub-agents are disabled by AgentConfig.", None
-            result = await subagent_runner.run(SpawnSubagentArgs.model_validate(args))
-            return result.summary, result
-        if name == "call_mcp_tool":
+        elif name == "call_mcp_tool":
             if not mcp_enabled or mcp_manager is None:
-                return "Error: MCP integration is disabled or not configured.", None
-            parsed_mcp = CallMCPToolArgs.model_validate(args)
-            out = await mcp_manager.call_tool(
-                parsed_mcp.server_name,
-                parsed_mcp.tool_name,
-                parsed_mcp.arguments,
-            )
-            return out, None
-        raise ValueError(f"Unsupported parallel tool: {name}")
+                out = "Error: MCP integration is disabled or not configured."
+            else:
+                parsed_mcp = CallMCPToolArgs.model_validate(args)
+                out = await mcp_manager.call_tool(
+                    parsed_mcp.server_name,
+                    parsed_mcp.tool_name,
+                    parsed_mcp.arguments,
+                )
+        else:
+            raise ValueError(f"Unsupported parallel tool: {name}")
+
+        duration_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        await _emit_event(
+            on_event,
+            "tool_end",
+            {
+                "call_id": call_id,
+                "name": name,
+                "arguments": args,
+                "output": out,
+                "duration_ms": duration_ms,
+                "rejected": False,
+                "step": step_num,
+            },
+        )
+        return out, None
 
     async def execute_tools(state: AgentState) -> dict[str, Any]:
         tool_names = [tc["name"] for tc in state["pending_tool_calls"]]
@@ -570,7 +659,10 @@ def build_agent_graph(
         parallel_outputs: dict[int, tuple[str, SubagentResult | None]] = {}
         if parallel_indices:
             gathered = await asyncio.gather(
-                *(_run_parallel_call(pending[idx]) for idx in parallel_indices)
+                *(
+                    _run_parallel_call(pending[idx], step_num=state["step_count"])
+                    for idx in parallel_indices
+                )
             )
             for idx, res in zip(parallel_indices, gathered, strict=True):
                 parallel_outputs[idx] = res
@@ -602,12 +694,36 @@ def build_agent_graph(
                 continue
 
             if requires_confirmation(name, hitl_enabled=effective_hitl) and not approved:
+                rejected_content = f"Action '{name}' rejected by user: {reject_reason}"
+                await _emit_event(
+                    on_event,
+                    "tool_start",
+                    {
+                        "call_id": call_id,
+                        "name": name,
+                        "arguments": args,
+                        "step": state["step_count"],
+                    },
+                )
+                await _emit_event(
+                    on_event,
+                    "tool_end",
+                    {
+                        "call_id": call_id,
+                        "name": name,
+                        "arguments": args,
+                        "output": rejected_content,
+                        "duration_ms": 0.0,
+                        "rejected": True,
+                        "step": state["step_count"],
+                    },
+                )
                 ordered_tool_messages.append(
                     {
                         "role": "tool",
                         "tool_call_id": call_id,
                         "name": name,
-                        "content": f"Action '{name}' rejected by user: {reject_reason}",
+                        "content": rejected_content,
                     }
                 )
                 continue
@@ -616,45 +732,11 @@ def build_agent_graph(
                 parsed_todo = ManageTodoArgs.model_validate(args)
                 new_todo = [item.model_dump() for item in parsed_todo.items]
                 content = "TODO plan updated."
-            elif name == "activate_mcp_server":
-                if not mcp_enabled or mcp_manager is None:
-                    content = "Error: MCP integration is disabled or not configured."
-                else:
-                    parsed_act = ActivateMCPServerArgs.model_validate(args)
-                    content = await mcp_manager.activate_server(parsed_act.server_name)
-            elif name == "call_mcp_tool":
-                if not mcp_enabled or mcp_manager is None:
-                    content = "Error: MCP integration is disabled or not configured."
-                else:
-                    parsed_call = CallMCPToolArgs.model_validate(args)
-                    content = await mcp_manager.call_tool(
-                        parsed_call.server_name,
-                        parsed_call.tool_name,
-                        parsed_call.arguments,
-                    )
-            elif name == "apply_search_replace":
-                parsed_patch = ApplySearchReplaceArgs.model_validate(args)
-                content = await asyncio.to_thread(
-                    effective_toolkit.apply_search_replace, parsed_patch
+                await _emit_event(
+                    on_event,
+                    "todo",
+                    {"items": new_todo, "step": state["step_count"]},
                 )
-                if content.startswith("Successfully patched"):
-                    files_modified = True
-                    last_verified = False
-            elif name == "run_bash":
-                parsed_bash = RunBashArgs.model_validate(args)
-                content = await asyncio.to_thread(
-                    effective_toolkit.run_bash,
-                    parsed_bash,
-                    step_num=state["step_count"],
-                )
-                if is_verification_command(parsed_bash.command) and content.startswith(
-                    "[exit_code:"
-                ):
-                    if content.startswith("[exit_code: 0]"):
-                        files_modified = False
-                        last_verified = True
-                    else:
-                        last_verified = False
             elif name == "finish_task":
                 parsed_finish = FinishTaskArgs.model_validate(args)
                 gate_blocks = (
@@ -664,18 +746,107 @@ def build_agent_graph(
                     and state["step_count"] < max_steps
                 )
                 if gate_blocks:
+                    await _emit_event(
+                        on_event,
+                        "tool_start",
+                        {
+                            "call_id": call_id,
+                            "name": name,
+                            "arguments": args,
+                            "step": state["step_count"],
+                        },
+                    )
                     content = (
                         "Blocked finish_task: files were modified since the last passing "
                         "verification. You MUST run `pytest` or `ruff` via `run_bash` (or "
                         "`spawn_subagent(role='verifier', ...)`) and observe exit code 0 "
                         "before finishing."
                     )
+                    await _emit_event(
+                        on_event,
+                        "tool_end",
+                        {
+                            "call_id": call_id,
+                            "name": name,
+                            "arguments": args,
+                            "output": content,
+                            "duration_ms": 0.0,
+                            "rejected": False,
+                            "step": state["step_count"],
+                        },
+                    )
                 else:
                     finished = True
                     final_summary = parsed_finish.summary
                     content = f"Task marked complete: {parsed_finish.summary}"
             else:
-                content = f"Error: unknown tool '{name}'."
+                await _emit_event(
+                    on_event,
+                    "tool_start",
+                    {
+                        "call_id": call_id,
+                        "name": name,
+                        "arguments": args,
+                        "step": state["step_count"],
+                    },
+                )
+                t0 = time.perf_counter()
+                if name == "activate_mcp_server":
+                    if not mcp_enabled or mcp_manager is None:
+                        content = "Error: MCP integration is disabled or not configured."
+                    else:
+                        parsed_act = ActivateMCPServerArgs.model_validate(args)
+                        content = await mcp_manager.activate_server(parsed_act.server_name)
+                elif name == "call_mcp_tool":
+                    if not mcp_enabled or mcp_manager is None:
+                        content = "Error: MCP integration is disabled or not configured."
+                    else:
+                        parsed_call = CallMCPToolArgs.model_validate(args)
+                        content = await mcp_manager.call_tool(
+                            parsed_call.server_name,
+                            parsed_call.tool_name,
+                            parsed_call.arguments,
+                        )
+                elif name == "apply_search_replace":
+                    parsed_patch = ApplySearchReplaceArgs.model_validate(args)
+                    content = await asyncio.to_thread(
+                        effective_toolkit.apply_search_replace, parsed_patch
+                    )
+                    if content.startswith("Successfully patched"):
+                        files_modified = True
+                        last_verified = False
+                elif name == "run_bash":
+                    parsed_bash = RunBashArgs.model_validate(args)
+                    content = await asyncio.to_thread(
+                        effective_toolkit.run_bash,
+                        parsed_bash,
+                        step_num=state["step_count"],
+                    )
+                    if is_verification_command(parsed_bash.command) and content.startswith(
+                        "[exit_code:"
+                    ):
+                        if content.startswith("[exit_code: 0]"):
+                            files_modified = False
+                            last_verified = True
+                        else:
+                            last_verified = False
+                else:
+                    content = f"Error: unknown tool '{name}'."
+
+                duration_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                await _emit_event(
+                    on_event,
+                    "tool_end",
+                    {
+                        "call_id": call_id,
+                        "name": name,
+                        "arguments": args,
+                        "output": content,
+                        "duration_ms": duration_ms,
+                        "rejected": False,
+                        "step": state["step_count"],
+                    },
+                )
 
             ordered_tool_messages.append(
                 {

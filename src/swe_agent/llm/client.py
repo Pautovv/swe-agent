@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import inspect
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import suppress
 from typing import Any, Literal
 
@@ -238,6 +239,41 @@ def _extract_extra_content(call: Any) -> dict[str, Any] | None:
     return None
 
 
+def _merge_extra_content(
+    existing: dict[str, Any] | None,
+    incoming: Mapping[str, Any] | None,
+) -> dict[str, Any] | None:
+    if incoming is None:
+        return existing
+    merged = copy.deepcopy(existing) if existing is not None else {}
+    for key, val in incoming.items():
+        if isinstance(val, Mapping) and isinstance(merged.get(key), dict):
+            merged[key] = _merge_extra_content(merged[key], val)
+        else:
+            merged[key] = copy.deepcopy(val)
+    return merged
+
+
+def _extract_delta_thinking(delta: Any) -> str | None:
+    for key in ("reasoning_content", "reasoning", "thought", "thinking"):
+        val = _get_field(delta, key)
+        if isinstance(val, str) and val:
+            return val
+    return None
+
+
+async def _invoke_token_callback(
+    on_token: Callable[[str, str], Awaitable[None] | None] | None,
+    kind: str,
+    text: str,
+) -> None:
+    if on_token is None or not text:
+        return
+    maybe_coro = on_token(kind, text)
+    if inspect.isawaitable(maybe_coro):
+        await maybe_coro
+
+
 def _serialize_raw_tool_calls(raw_tool_calls: Sequence[Any]) -> list[dict[str, Any]]:
     """Convert SDK tool call objects into plain Chat Completions assistant dicts."""
     serialized: list[dict[str, Any]] = []
@@ -408,20 +444,32 @@ class LLMClient:
         *,
         fallback_non_strict_tools: list[dict[str, Any]] | None = None,
     ) -> Any:
-        """Execute chat.completions.create with 429/5xx backoff and strict->non-strict fallback."""
+        """Execute chat.completions.create with 429/5xx backoff and safe parameter fallbacks."""
         current_kwargs = dict(request_kwargs)
         used_strict_fallback = False
+        dropped_stream_options = False
+        transport_retries = 0
 
-        for retry_idx in range(self._rate_limit_max_retries + 1):
+        while True:
             try:
                 return await self._client.chat.completions.create(**current_kwargs)
-            except BadRequestError:
+            except BadRequestError as exc:
+                has_stream_options = "stream_options" in current_kwargs
                 has_strict = any(
                     isinstance(t, Mapping)
                     and isinstance(t.get("function"), Mapping)
                     and t["function"].get("strict") is True
                     for t in (current_kwargs.get("tools") or ())
                 )
+                err_msg = str(exc).lower()
+                if (
+                    has_stream_options
+                    and not dropped_stream_options
+                    and ("stream_options" in err_msg or not has_strict or used_strict_fallback)
+                ):
+                    dropped_stream_options = True
+                    current_kwargs.pop("stream_options", None)
+                    continue
                 if (
                     has_strict
                     and not used_strict_fallback
@@ -430,11 +478,16 @@ class LLMClient:
                     used_strict_fallback = True
                     current_kwargs["tools"] = fallback_non_strict_tools
                     continue
+                if has_stream_options and not dropped_stream_options:
+                    dropped_stream_options = True
+                    current_kwargs.pop("stream_options", None)
+                    continue
                 raise
             except (RateLimitError, InternalServerError, APIConnectionError) as exc:
-                if retry_idx >= self._rate_limit_max_retries:
+                if transport_retries >= self._rate_limit_max_retries:
                     raise
-                delay = min(self._rate_limit_base_delay * (2**retry_idx), 35.0)
+                delay = min(self._rate_limit_base_delay * (2**transport_retries), 35.0)
+                transport_retries += 1
                 response = getattr(exc, "response", None)
                 retry_after = (
                     response.headers.get("retry-after")
@@ -446,7 +499,95 @@ class LLMClient:
                         delay = max(delay, min(float(retry_after), 60.0))
                 await asyncio.sleep(delay)
 
-        raise LLMResponseError("Exhausted transport retries.")
+    async def _consume_streaming_completion(
+        self,
+        stream: Any,
+        *,
+        target_model: str,
+        on_token: Callable[[str, str], Awaitable[None] | None] | None,
+    ) -> tuple[str | None, list[dict[str, Any]], UsageStats, str, str | None]:
+        """Collect streamed content/thinking deltas, tool calls, and usage."""
+        content_parts: list[str] = []
+        tool_calls_by_index: dict[int, dict[str, Any]] = {}
+        stream_usage = UsageStats()
+        response_model = target_model
+        finish_reason: str | None = None
+        saw_choice = False
+
+        async for chunk in stream:
+            usage = _get_field(chunk, "usage")
+            if usage is not None:
+                stream_usage = parse_usage(usage)
+
+            chunk_model = _get_field(chunk, "model")
+            if chunk_model:
+                response_model = chunk_model
+
+            choices = _get_field(chunk, "choices")
+            if not choices:
+                continue
+
+            saw_choice = True
+            choice = choices[0]
+            fr = _get_field(choice, "finish_reason")
+            if fr is not None:
+                finish_reason = fr
+
+            delta = _get_field(choice, "delta")
+            if delta is None:
+                continue
+
+            thinking_delta = _extract_delta_thinking(delta)
+            if thinking_delta:
+                await _invoke_token_callback(on_token, "thinking", thinking_delta)
+
+            content_delta = _get_field(delta, "content")
+            if isinstance(content_delta, str) and content_delta:
+                content_parts.append(content_delta)
+                await _invoke_token_callback(on_token, "content", content_delta)
+
+            delta_tool_calls = _get_field(delta, "tool_calls") or []
+            for tc_delta in delta_tool_calls:
+                idx = _get_field(tc_delta, "index")
+                tc_index = int(idx) if idx is not None else len(tool_calls_by_index)
+                entry = tool_calls_by_index.setdefault(
+                    tc_index,
+                    {
+                        "id": "",
+                        "type": "function",
+                        "function": {"name": "", "arguments": ""},
+                    },
+                )
+                tc_id = _get_field(tc_delta, "id")
+                if tc_id:
+                    entry["id"] = tc_id
+
+                fn = _get_field(tc_delta, "function")
+                if fn is not None:
+                    fn_name = _get_field(fn, "name")
+                    if fn_name:
+                        entry["function"]["name"] += fn_name
+                    fn_args = _get_field(fn, "arguments")
+                    if fn_args is not None:
+                        entry["function"]["arguments"] += fn_args
+
+                extra_content = _extract_extra_content(tc_delta)
+                thought_sig = _get_field(tc_delta, "thought_signature")
+                if thought_sig is not None:
+                    merged_extra = dict(extra_content or {})
+                    merged_extra.setdefault("thought_signature", thought_sig)
+                    extra_content = merged_extra
+                if extra_content is not None:
+                    entry["extra_content"] = _merge_extra_content(
+                        entry.get("extra_content"), extra_content
+                    )
+
+        if not saw_choice:
+            raise LLMResponseError("LLM response contained no choices.")
+
+        content = "".join(content_parts) if content_parts else None
+        raw_tool_calls = [tool_calls_by_index[idx] for idx in sorted(tool_calls_by_index)]
+        return content, raw_tool_calls, stream_usage, response_model, finish_reason
 
     async def complete(
         self,
@@ -460,6 +601,7 @@ class LLMClient:
         max_tokens: int | None = None,
         max_retries: int | None = None,
         extra_body: dict[str, Any] | None = None,
+        on_token: Callable[[str, str], Awaitable[None] | None] | None = None,
     ) -> LLMResponse:
         """Send a chat completion request with automatic tool-call validation retries."""
         target_model = model or self._settings.orchestrator_model
@@ -513,23 +655,40 @@ class LLMClient:
                     request_kwargs["max_tokens"] = max_tokens
                 if merged_extra_body is not None:
                     request_kwargs["extra_body"] = merged_extra_body
+                if on_token is not None:
+                    request_kwargs["stream"] = True
+                    request_kwargs["stream_options"] = {"include_usage": True}
 
                 raw_response = await self._create_completion_with_backoff(
                     request_kwargs,
                     fallback_non_strict_tools=fallback_non_strict_tools,
                 )
-                total_usage = total_usage + parse_usage(_get_field(raw_response, "usage"))
+                if on_token is not None:
+                    (
+                        content,
+                        raw_tool_calls,
+                        stream_usage,
+                        response_model,
+                        finish_reason,
+                    ) = await self._consume_streaming_completion(
+                        raw_response,
+                        target_model=target_model,
+                        on_token=on_token,
+                    )
+                    total_usage = total_usage + stream_usage
+                else:
+                    total_usage = total_usage + parse_usage(_get_field(raw_response, "usage"))
 
-                choices = _get_field(raw_response, "choices")
-                if not choices:
-                    raise LLMResponseError("LLM response contained no choices.")
+                    choices = _get_field(raw_response, "choices")
+                    if not choices:
+                        raise LLMResponseError("LLM response contained no choices.")
 
-                choice = choices[0]
-                message = _get_field(choice, "message")
-                content = _get_field(message, "content")
-                raw_tool_calls = _get_field(message, "tool_calls") or []
-                finish_reason = _get_field(choice, "finish_reason")
-                response_model = _get_field(raw_response, "model") or target_model
+                    choice = choices[0]
+                    message = _get_field(choice, "message")
+                    content = _get_field(message, "content")
+                    raw_tool_calls = _get_field(message, "tool_calls") or []
+                    finish_reason = _get_field(choice, "finish_reason")
+                    response_model = _get_field(raw_response, "model") or target_model
 
                 validated_calls: list[ValidatedToolCall] = []
                 validation_errors: list[ToolCallValidationError] = []

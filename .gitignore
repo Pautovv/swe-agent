@@ -9,3 +9,6 @@ dist/
 build/
 .eval_workspaces/
 eval_results/
+.swe_ui_sessions.json
+web/node_modules/
+web/dist/
