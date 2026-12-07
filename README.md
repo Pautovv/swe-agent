@@ -1,13 +1,15 @@
 # swe-agent
 
-Autonomous Software Engineering (SWE) agent CLI built in Python with the native `openai` SDK (`AsyncOpenAI` over OpenRouter), `LangGraph`, isolated Docker sandboxing, Cache-Safe MCP Progressive Disclosure, and self-hosted Langfuse observability.
+Autonomous Software Engineering (SWE) agent (Web UI & CLI) built in Python with the native `openai` SDK (`AsyncOpenAI` over OpenRouter), `LangGraph`, isolated Docker sandboxing, Cache-Safe MCP Progressive Disclosure, and self-hosted Langfuse observability.
+
+![swe-agent Web UI Demo](assets/swe_agent_demo.gif)
 
 ## Architecture (6 Layers)
 
 ```text
 +------------------------------------------------------------------------------+
-| Layer 6: CLI & Evaluation Harness                                            |
-|   swe-agent run | eval | report   (Typer + Rich, SWE-bench Lite Ablations)   |
+| Layer 6: Web UI, CLI & Evaluation Harness                                    |
+|   FastAPI + SSE + React/Vite Web UI | swe-agent run | eval | report          |
 +------------------------------------------------------------------------------+
 | Layer 5: Observability & Tracing                                             |
 |   AgentTracer (Langfuse 5.x + safe no-op mode: root trace -> spans -> gen)   |
@@ -58,6 +60,26 @@ docker compose -f docker-compose.langfuse.yml up -d
 ```
 
 Set `LANGFUSE_PUBLIC_KEY` and `LANGFUSE_SECRET_KEY` in `.env` (matching the compose defaults for local dev) and open `http://localhost:3000` to inspect nested trace trees (`root task -> graph step spans -> LLM generations with prompt/completion/cached tokens, latency & estimated cost -> parallel sub-agent spans`). `AgentTracer` auto-detects Langfuse v2 (`/api/public/ingestion`) vs v3+ (SDK OTEL) and falls back to safe no-op mode when keys are empty.
+
+## Web UI
+
+A local web interface (`FastAPI` + Server-Sent Events backend in `src/swe_agent/web/server.py`, `React` + `Vite` + `Tailwind CSS` frontend in `web/`) lets you run and monitor the agent interactively in the browser:
+
+- **Live SSE Activity Stream**: Real-time visibility into agent steps, tool executions, parallel sub-agents, context compaction, and syntax-highlighted Markdown responses.
+- **Interactive HITL Approval Cards**: Approve or reject mutating/destructive tool calls (with optional rejection feedback) directly in the chat stream, or toggle HITL per session.
+- **Persistent Sessions & Repo Picker**: Chat sessions are persisted locally in `.swe_ui_sessions.json` with sidebar history, stop/cancel support, preset switching (`baseline` / `context_eng` / `full`), native folder picker, and per-run token/cache/cost telemetry.
+
+```bash
+# Terminal 1: Start the FastAPI + SSE backend (http://127.0.0.1:8000)
+uv run uvicorn swe_agent.web.server:app --reload --port 8000
+
+# Terminal 2: Install frontend dependencies and start Vite dev server (http://127.0.0.1:5173)
+cd web
+npm install
+npm run dev
+```
+
+Open `http://127.0.0.1:5173` in your browser (Vite proxies `/api` requests to the FastAPI backend on port `8000`).
 
 ## CLI Usage
 
